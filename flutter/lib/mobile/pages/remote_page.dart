@@ -104,6 +104,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final FocusNode _physicalFocusNode = FocusNode();
   var _showEdit = false; // use soft keyboard
 
+  // Text compose mode: type locally with the phone IME (e.g. Japanese
+  // conversion) without sending any keys to the peer, then send the
+  // finished text in one go via `sessionInputString`.
+  bool _textComposeMode = false;
+  bool _composeSendNewline = false;
+  final TextEditingController _composeController = TextEditingController();
+  final FocusNode _composeFocusNode = FocusNode();
+
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
 
@@ -205,6 +213,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     await gFFI.invokeMethod("enable_soft_keyboard", true);
     _mobileFocusNode.dispose();
     _physicalFocusNode.dispose();
+    _composeController.dispose();
+    _composeFocusNode.dispose();
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     _waylandKeyboardGateWorker?.dispose();
     inputModel.keyboardInputAllowed = true;
@@ -288,7 +298,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       // [pi.version.isNotEmpty] -> check ready or not, avoid login without soft-keyboard
       if (gFFI.chatModel.chatWindowOverlayEntry == null &&
-          gFFI.ffiModel.pi.version.isNotEmpty) {
+          gFFI.ffiModel.pi.version.isNotEmpty &&
+          !_textComposeMode) {
         gFFI.invokeMethod("enable_soft_keyboard", false);
       }
 
@@ -313,7 +324,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
-        _mobileFocusNode.requestFocus();
+        if (_textComposeMode) {
+          _composeFocusNode.requestFocus();
+        } else {
+          _mobileFocusNode.requestFocus();
+        }
       });
     }
     // update for Scaffold
@@ -417,6 +432,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   // handle mobile virtual keyboard
   void handleSoftKeyboardInput(String newValue) {
+    if (_textComposeMode) {
+      return;
+    }
     if (!inputModel.keyboardInputAllowed) {
       return;
     }
@@ -480,6 +498,107 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         _mobileFocusNode.requestFocus();
       });
     });
+  }
+
+  void _toggleTextComposeMode() {
+    setState(() {
+      _textComposeMode = !_textComposeMode;
+      if (_textComposeMode) {
+        // Hide the legacy hidden field so no per-character diff is sent.
+        _showEdit = false;
+      }
+    });
+    if (_textComposeMode) {
+      gFFI.invokeMethod("enable_soft_keyboard", true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _textComposeMode) {
+          _composeFocusNode.requestFocus();
+        }
+      });
+    } else {
+      _composeFocusNode.unfocus();
+      _physicalFocusNode.requestFocus();
+    }
+  }
+
+  void _sendComposedText() {
+    if (!inputModel.keyboardInputAllowed) {
+      return;
+    }
+    final text = _composeController.text;
+    if (text.isEmpty && !_composeSendNewline) {
+      return;
+    }
+    if (text.isNotEmpty) {
+      bind.sessionInputString(sessionId: sessionId, value: text);
+    }
+    if (_composeSendNewline) {
+      inputModel.inputKey('VK_RETURN');
+    }
+    _composeController.clear();
+    _composeFocusNode.requestFocus();
+  }
+
+  Widget _textComposeBar() {
+    return Positioned(
+      left: 8,
+      right: 8,
+      bottom: 8,
+      // Keep key events local while composing; nothing is sent to the
+      // peer until the send button is pressed.
+      child: Focus(
+        onKeyEvent: (node, event) => KeyEventResult.handled,
+        child: Material(
+          elevation: 8,
+          borderRadius: BorderRadius.circular(8),
+          color: Theme.of(context).colorScheme.surface,
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _composeController,
+                    focusNode: _composeFocusNode,
+                    autofocus: true,
+                    minLines: 1,
+                    maxLines: 3,
+                    textInputAction: TextInputAction.newline,
+                    decoration: const InputDecoration(
+                      hintText: 'ここで日本語入力（送信で一括送信）',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Checkbox(
+                          value: _composeSendNewline,
+                          onChanged: (value) => setState(
+                              () => _composeSendNewline = value ?? false),
+                        ),
+                        const Text('改行'),
+                      ],
+                    ),
+                    ElevatedButton(
+                      onPressed: _sendComposedText,
+                      child: const Text('送信'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _bottomWidget() => _showGestureHelp
@@ -642,6 +761,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   icon: Icon(Icons.keyboard),
                                   onPressed: openKeyboard),
                               IconButton(
+                                  color: _textComposeMode
+                                      ? Colors.amber
+                                      : Colors.white,
+                                  icon: Icon(Icons.text_fields),
+                                  tooltip: 'テキスト入力モード',
+                                  onPressed: _toggleTextComposeMode),
+                              IconButton(
                                 color: Colors.white,
                                 icon: const Icon(Icons.build),
                                 onPressed: () => gFFI.dialogManager
@@ -653,6 +779,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   color: Colors.white,
                                   icon: Icon(Icons.keyboard),
                                   onPressed: openKeyboard),
+                              IconButton(
+                                  color: _textComposeMode
+                                      ? Colors.amber
+                                      : Colors.white,
+                                  icon: Icon(Icons.text_fields),
+                                  tooltip: 'テキスト入力モード',
+                                  onPressed: _toggleTextComposeMode),
                               if (bind.mainGetBuildinOption(
                                       key: kOptionHideToolbarKeyboardSettings) !=
                                   'Y')
@@ -732,6 +865,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           FloatingMouse(
             ffi: gFFI,
           ),
+        if (_textComposeMode) _textComposeBar(),
       ]);
 
   Widget getBodyForMobile() {
